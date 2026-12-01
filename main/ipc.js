@@ -1,6 +1,6 @@
 /** All IPC handlers. Registered on require (same lifecycle as before the split). */
 const electron = require('electron');
-const { app, ipcMain } = electron;
+const { app, ipcMain, shell } = electron;
 const bridge = require('./bridge');
 const fetch = require('node-fetch');
 const fs = require('fs-extra');
@@ -8,7 +8,7 @@ const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const { INSTANCES_DIR, SERVERS_DIR, USER_DATA, AUTH_CACHE_DIR } = require('./paths');
 const { loadSettings, saveSettings } = require('./settings');
-const { getAuthState, startDeviceCodeFlow, pollDeviceCodeToken } = require('./auth');
+const { getAuthState, startDeviceCodeFlow, pollDeviceCodeToken, cancelAuthFlow } = require('./auth');
 const {
   loadInstances, createInstance, deleteInstance, updateInstance, duplicateInstance, repairInstance,
   readInstanceConfig, instanceIconDir, writeInstanceIconFile, exportInstanceZip, importInstanceZip,
@@ -85,6 +85,7 @@ ipcMain.handle('auth:logout', () => {
   const settings = loadSettings();
   const newSettings = { ...settings, auth: null };
   saveSettings(newSettings);
+  cancelAuthFlow(global.__zenonAuthSession);
   global.__zenonAuthSession = null;
   try {
     fs.emptyDirSync(AUTH_CACHE_DIR);

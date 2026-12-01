@@ -2,6 +2,17 @@
 
 All notable changes to **Zenon Client** are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/) and uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.5] - 2026-12-01
+
+### Fixed
+- **Microsoft sign-in failed at the final step on 1.1.4.** `main/auth.js` called `uuidv4()` without importing it, so even after the Microsoft → Xbox → Minecraft exchange succeeded the session save threw `uuidv4 is not defined` and every login failed. Added the missing `uuid` import.
+- **"Open Microsoft page" threw `shell is not defined`.** `main/ipc.js` used Electron's `shell` without importing it, so the device-code page never opened from the launcher. The handler now imports it.
+- **Sign-in could die after 3 minutes or hang forever.** The device-code wait now uses Microsoft's full `expires_in` (~15 minutes) plus 60 seconds of slack instead of a hard 3-minute cap. Early Xbox/Minecraft token failures surface immediately, a device-code request that never returns is bounded at 30 seconds, and silent token refresh is bounded at 90 seconds.
+- **Logging out during sign-in could resurrect the session.** Logout now cancels the in-flight device-code poll and blocks a late approval from saving an account you just removed.
+
+### Changed
+- `withSilencedAuthLogs` now awaits async auth work, so prismarine-auth's noisy `[msa]` output stays suppressed for the whole flow.
+
 ## [1.1.4] - 2026-11-19
 
 ### Changed

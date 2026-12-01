@@ -25,7 +25,7 @@ function patchAuthConsole() {
   global.__zenonStdoutPatched = true;
 }
 
-function withSilencedAuthLogs(fn) {
+async function withSilencedAuthLogs(fn) {
   const wrap = (orig) => (...args) => {
     const first = args?.[0];
     if (typeof first === 'string' && first.startsWith('[msa]')) return;
@@ -45,7 +45,7 @@ function withSilencedAuthLogs(fn) {
   console.error = wrap(orig.error);
 
   try {
-    return fn();
+    return await fn();
   } finally {
     console.log = orig.log;
     console.info = orig.info;

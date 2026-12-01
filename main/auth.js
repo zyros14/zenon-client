@@ -1,6 +1,7 @@
 /** Microsoft (device-code) auth — device code flow, token cache in settings.json. */
 const fetch = require('node-fetch');
 const fs = require('fs-extra');
+const { v4: uuidv4 } = require('uuid');
 const { Authflow, Titles } = require('prismarine-auth');
 const bridge = require('./bridge');
 const { AUTH_CACHE_DIR } = require('./paths');
@@ -14,6 +15,28 @@ function nowMs() { return Date.now(); }
 function isExpired(expiresAtMs, skewMs = 60_000) {
   if (!expiresAtMs) return true;
   return nowMs() + skewMs >= expiresAtMs;
+}
+
+const CODE_REQUEST_TIMEOUT_MS = 30_000;
+// Microsoft device codes live for ~15 minutes. Let the user use that whole window
+// (plus slack for the Xbox/Minecraft exchange) instead of a short fixed timeout.
+const DEVICE_CODE_SLACK_MS = 60_000;
+
+function withDeadline(promise, deadlineMs, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), Math.max(0, deadlineMs - Date.now()));
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Stop prismarine's device-code polling loop and prevent a late success from saving. */
+function cancelAuthFlow(session) {
+  if (!session) return;
+  session.cancelled = true;
+  try {
+    if (session.flow?.msa) session.flow.msa.polling = false;
+  } catch (e) {}
 }
 
 async function postForm(url, form, headers = {}) {
@@ -167,14 +190,18 @@ async function startDeviceCodeFlow(settings) {
   // We keep the old settings fields, but auth is driven through the library.
   fs.ensureDirSync(AUTH_CACHE_DIR);
 
-  if (global.__zenonAuthSession?.status === 'polling' || global.__zenonAuthSession?.status === 'waiting_code') {
-    const s = global.__zenonAuthSession;
-    if (s.codePayload) {
-      zenonAuthLog('device_flow_reuse', 'returning existing device code');
-      return s.codePayload;
-    }
+  const existing = global.__zenonAuthSession;
+  if (existing?.codePayload && ['waiting_code', 'polling'].includes(existing.status)) {
+    zenonAuthLog('device_flow_reuse', 'returning existing device code');
+    return existing.codePayload;
+  }
+  if (existing && ['waiting_code', 'polling'].includes(existing.status)) {
     zenonAuthLog('device_flow_reuse', 'waiting for existing code promise');
-    return await s.codePromise;
+    return await withDeadline(
+      existing.codePromise,
+      Date.now() + CODE_REQUEST_TIMEOUT_MS,
+      'Microsoft did not return a sign-in code in time.'
+    );
   }
 
   zenonAuthLog('device_flow_start');
@@ -184,7 +211,11 @@ async function startDeviceCodeFlow(settings) {
     codePayload: null,
     error: null,
     done: null,
-    codePromise: null
+    codePromise: null,
+    tokenPromise: null,
+    deadline: Date.now() + CODE_REQUEST_TIMEOUT_MS,
+    cancelled: false,
+    flow: null
   };
   global.__zenonAuthSession = session;
 
@@ -204,13 +235,15 @@ async function startDeviceCodeFlow(settings) {
       forceRefresh: true
     },
     (r) => {
+      const expiresIn = Number(r.expires_in) || 900;
       session.status = 'polling';
+      session.deadline = Date.now() + (expiresIn * 1000) + DEVICE_CODE_SLACK_MS;
       session.codePayload = {
         user_code: r.user_code,
         device_code: r.device_code,
         verification_uri: r.verification_uri,
         verification_uri_complete: r.verification_uri_complete,
-        expires_in: r.expires_in,
+        expires_in: expiresIn,
         interval: r.interval
       };
       zenonAuthLog('device_code_issued', `user_code=${r.user_code}`);
@@ -218,57 +251,83 @@ async function startDeviceCodeFlow(settings) {
     }
   );
 
-  session.done = withSilencedAuthLogs(() => (async () => {
-    zenonAuthLog('microsoft_poll', 'waiting for browser approval + Xbox/Minecraft token…');
-    // fetchProfile/fetchEntitlements inside prismarine use fetch() with no timeout and can hang forever
-    // after the browser already shows “signed in”, leaving the launcher stuck on “Waiting…”.
-    const AUTH_CHAIN_MS = 180_000;
-    const mc = await Promise.race([
-      flow.getMinecraftJavaToken({ fetchProfile: false, fetchEntitlements: false }),
-      new Promise((_, rej) =>
-        setTimeout(
-          () =>
-            rej(
-              new Error(
-                'Sign-in stalled while contacting Xbox or Minecraft services. Check your connection, VPN, or firewall, then try again.'
-              )
-            ),
-          AUTH_CHAIN_MS
-        )
-      )
-    ]);
-    if (!mc?.token) throw new Error('Microsoft login failed: no access token');
-    zenonAuthLog('minecraft_token_received');
-    const apiProfile = await fetchMinecraftProfileShort(mc.token, 12_000);
-    const mcForProfile =
-      apiProfile && apiProfile.id && apiProfile.name ? { ...mc, profile: apiProfile } : mc;
-    const profile = profileFromMinecraftResponse(mcForProfile);
-    if (!profile) {
-      throw new Error('Could not read your Minecraft profile. If you use Game Pass, sign in once on minecraft.net or the official launcher, then try again.');
-    }
-    zenonAuthLog('profile_ok', profile.name);
+  session.flow = flow;
+  // Start polling immediately; prismarine requests the device code inside this call.
+  session.tokenPromise = flow.getMinecraftJavaToken({ fetchProfile: false, fetchEntitlements: false });
 
-    const current = loadSettings();
-    const auth = {
-      clientToken: uuidv4(),
-      minecraft: { accessToken: mc.token, expiresAt: nowMs() + 86_400_000 },
-      profile: { id: profile.id, name: profile.name },
-      loggedInAt: new Date().toISOString()
-    };
-    saveSettings({ ...current, auth });
-    session.status = 'success';
-    zenonAuthLog('session_saved');
-    notifyAuthFinished(true);
-    return auth;
-  })()).catch((e) => {
-    session.status = 'error';
-    session.error = e?.message || 'Auth failed';
-    zenonAuthLog('session_error', session.error);
-    notifyAuthFinished(false);
+  session.done = withSilencedAuthLogs(async () => {
+    try {
+      // If the token chain fails before a code is issued, don't leave the UI on
+      // "Starting..." forever.
+      const codePayload = await Promise.race([
+        session.codePromise,
+        session.tokenPromise.then(() => null, (e) => { throw e; })
+      ]);
+      if (!codePayload) throw new Error('Microsoft sign-in finished before a code was issued. Try again.');
+
+      zenonAuthLog('microsoft_poll', 'waiting for browser approval + Xbox/Minecraft token…');
+      const mc = await withDeadline(
+        session.tokenPromise,
+        session.deadline,
+        'Sign-in code expired. Click "Sign in with Microsoft" to get a new code.'
+      );
+      if (!mc?.token) throw new Error('Microsoft login failed: no access token');
+      zenonAuthLog('minecraft_token_received');
+      const apiProfile = await fetchMinecraftProfileShort(mc.token, 12_000);
+      const mcForProfile =
+        apiProfile && apiProfile.id && apiProfile.name ? { ...mc, profile: apiProfile } : mc;
+      const profile = profileFromMinecraftResponse(mcForProfile);
+      if (!profile) {
+        throw new Error('Could not read your Minecraft profile. If you use Game Pass, sign in once on minecraft.net or the official launcher, then try again.');
+      }
+      zenonAuthLog('profile_ok', profile.name);
+
+      // Logout while waiting must not resurrect a session.
+      if (session.cancelled || global.__zenonAuthSession !== session) return null;
+
+      const current = loadSettings();
+      const auth = {
+        clientToken: uuidv4(),
+        minecraft: { accessToken: mc.token, expiresAt: nowMs() + 86_400_000 },
+        profile: { id: profile.id, name: profile.name },
+        loggedInAt: new Date().toISOString()
+      };
+      saveSettings({ ...current, auth });
+      session.status = 'success';
+      zenonAuthLog('session_saved');
+      notifyAuthFinished(true);
+      return auth;
+    } catch (e) {
+      if (session.status !== 'error') {
+        session.status = 'error';
+        session.error = e?.message || 'Auth failed';
+        zenonAuthLog('session_error', session.error);
+        if (global.__zenonAuthSession === session && !session.cancelled) notifyAuthFinished(false);
+      }
+      return null;
+    }
   });
 
-  // Wait until we have a code to return (IPC can then show link + code in the UI)
-  return await session.codePromise;
+  // Wait until we have a code to return (IPC can then show link + code in the UI).
+  try {
+    const code = await withDeadline(
+      Promise.race([
+        session.codePromise,
+        session.tokenPromise.then(() => null, (e) => { throw e; })
+      ]),
+      session.deadline,
+      'Microsoft did not return a sign-in code in time. Check your connection and try again.'
+    );
+    if (!code) throw new Error('Microsoft sign-in finished before a code was issued. Try again.');
+    return code;
+  } catch (e) {
+    cancelAuthFlow(session);
+    session.status = 'error';
+    session.error = e?.message || 'Auth failed';
+    zenonAuthLog('device_code_error', session.error);
+    notifyAuthFinished(false);
+    throw e;
+  }
 }
 
 
@@ -385,15 +444,11 @@ async function ensureMinecraftAuthFresh() {
   // Bounded silent refresh: if the cached Microsoft session is also expired, prismarine would
   // start a device-code sign-in nobody can see (packaged GUI) and the launch would hang forever.
   const SILENT_REFRESH_MS = 90_000;
-  const mc = await Promise.race([
+  const mc = await withDeadline(
     withSilencedAuthLogs(() => flow.getMinecraftJavaToken({ fetchProfile: false, fetchEntitlements: false })),
-    new Promise((_, rej) =>
-      setTimeout(
-        () => rej(new Error('Your Microsoft session has expired. Please sign in again (Settings → Logout, then sign in).')),
-        SILENT_REFRESH_MS
-      )
-    )
-  ]).catch((e) => {
+    Date.now() + SILENT_REFRESH_MS,
+    'Your Microsoft session has expired. Please sign in again (Settings → Logout, then sign in).'
+  ).catch((e) => {
     throw e instanceof Error ? e : new Error(String(e));
   });
   if (!mc?.token) {
@@ -428,5 +483,6 @@ module.exports = {
   pollDeviceCodeToken,
   refreshMsaToken,
   acquireMinecraftTokens,
-  ensureMinecraftAuthFresh
+  ensureMinecraftAuthFresh,
+  cancelAuthFlow
 };
