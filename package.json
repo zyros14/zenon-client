@@ -1,0 +1,58 @@
+{
+  "name": "zenon-client",
+  "version": "1.1.6",
+  "description": "Zenon Client - A modern Minecraft launcher",
+  "main": "main.js",
+  "scripts": {
+    "postinstall": "node scripts/reapply-prismarine-live-patch.js",
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "dist:win": "electron-builder --win",
+    "test": "node --test",
+    "check": "node --check main.js && node --check preload.js && node --check main/index.js"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.12",
+    "electron-updater": "^6.8.11",
+    "fs-extra": "^11.2.0",
+    "minecraft-launcher-core": "^3.7.1",
+    "node-fetch": "^2.7.0",
+    "prismarine-auth": "^2.5.0",
+    "skinview3d": "^3.4.2",
+    "three": "^0.187.0",
+    "uuid": "^9.0.0"
+  },
+  "devDependencies": {
+    "electron": "^45.4.1",
+    "electron-builder": "^26.8.1",
+    "png2icons": "^2.0.1",
+    "ws": "^8.23.0"
+  },
+  "author": "Zenon Client",
+  "license": "MIT",
+  "build": {
+    "appId": "com.zenon.client",
+    "productName": "Zenon Client",
+    "files": [
+      "main.js",
+      "preload.js",
+      "main/**",
+      "src/**",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis",
+      "artifactName": "Zenon-Client-Setup-${version}.${ext}"
+    },
+    "directories": {
+      "output": "dist"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "zyros14",
+        "repo": "zenon-client"
+      }
+    ]
+  }
+}
